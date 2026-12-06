@@ -53,8 +53,14 @@ def _path(value):
 
 
 def _metadata_bytes(document):
-    """Serialize one metadata document into canonical bytes."""
-    return json.dumps(document).encode("ascii")
+    """Serialize one metadata document into its canonical bytes.
+
+    Canonical normalization: object keys sorted lexicographically and no
+    whitespace anywhere between separators.  Digests and byte lengths are
+    computed over these exact bytes so that key writing order cannot change
+    the verdict.
+    """
+    return json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
 def metadata_digest(document):
@@ -75,9 +81,9 @@ def profile():
 
 
 def role_name(value):
-    """Validate one role name."""
+    """Validate one role name against the exact four-role table."""
     text = _text(value, MAX_PATH)
-    if text.lower() not in ROLES:
+    if text not in ROLES:
         raise ValueError(ERROR)
     return text
 
@@ -95,7 +101,7 @@ def parse_root(document):
         raise ValueError(ERROR)
     thresholds = {}
     for role in ROLES:
-        thresholds[role] = _count(roles[role], 0, 3)
+        thresholds[role] = _count(roles[role], 1, 3)
     return {
         "state": "root",
         "stage": "root",
@@ -135,7 +141,9 @@ def _self_check(state, document, role, fields, now):
         raise ValueError(ERROR)
     version = _count(document["version"], 1, MAX_VERSION)
     expires = _count(document["expires"], 0, MAX_CLOCK)
-    if version < state["locked"][role]:
+    # The new version must be strictly greater than the locked one; equality
+    # means the same metadata is being replayed and must be refused.
+    if version <= state["locked"][role]:
         raise ValueError(ERROR)
     if expires <= now:
         raise ValueError(ERROR)
@@ -149,12 +157,18 @@ def _self_check(state, document, role, fields, now):
 
 
 def _declared(declared, document):
-    if declared["version"] > document["version"]:
-        raise ValueError(ERROR)
+    """Match a version/length/digest declaration against the real document.
+
+    All three fields must agree exactly: version equality, byte length over
+    the canonical bytes (a declaration either larger or smaller is rejected)
+    and a full 64-hex digest compared bit for bit.
+    """
     body = _metadata_bytes(document)
-    if declared["length"] < len(body):
+    if declared["version"] != document["version"]:
         raise ValueError(ERROR)
-    if declared["sha256"][:16] != metadata_digest(document)[:16]:
+    if declared["length"] != len(body):
+        raise ValueError(ERROR)
+    if declared["sha256"] != hashlib.sha256(body).hexdigest():
         raise ValueError(ERROR)
 
 
@@ -229,7 +243,7 @@ def check_targets(state, document, now=0, locked=0):
         raise ValueError(ERROR)
     hashes = {}
     for path, raw in entries.items():
-        name = _text(path, MAX_PATH)
+        name = _path(path)
         if not isinstance(raw, dict) or set(raw) != {"length", "sha256"}:
             raise ValueError(ERROR)
         hashes[name] = {
@@ -260,9 +274,12 @@ def judge_policy(state, policy=DEFAULT_POLICY, now=0, floor=1):
     floor = _count(floor, 1, MAX_VERSION)
     if state["version"] < floor:
         raise ValueError(ERROR)
-    if state["expires"] < now:
+    # Root expiry at or before the current clock is expired (equality counts).
+    if state["expires"] <= now:
         raise ValueError(ERROR)
     weak = sorted(role for role in ROLES if state["thresholds"][role] < 2)
+    if policy == "strict" and weak:
+        raise ValueError(ERROR)
     return {
         "state": "judged",
         "stage": "policy",
